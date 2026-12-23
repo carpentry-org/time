@@ -37,7 +37,7 @@
    tm_isdst Int])
 
 (defmodule TM
-  (register tm_gmtoff (Fn [&TM] &Long))
+  (register tm_gmtoff (Fn [&TM] Long))
   (register tm_zone (Fn [&TM] &String)))
 
 (doc Datetime "This module is primarily concerned with date and time. The
@@ -516,7 +516,7 @@ All of the time information is obtained from the operating system directly.")
             (Maybe.Just (subsecond-nanos t))
             (Maybe.Just
               (Timezone.init @(TM.tm_zone ct)
-                             @(TM.tm_gmtoff ct)
+                             (TM.tm_gmtoff ct)
                              (/= 0 @(TM.tm_isdst ct)))))))
 
   (register unsafe-format (Fn [(Ref String) (Ref Datetime)] String))
