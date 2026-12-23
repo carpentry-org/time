@@ -208,6 +208,7 @@ Use it with [`Datetime.in-zone`](./Datetime.html#in-zone) and
 9636), for programs that bring their own. `name` only appears in the error.
 
 A file that counts leap seconds is an error, since UNIX timestamps don’t.")
+  (sig from-bytes (Fn [&String &(Array Byte)] (Result ZoneInfo String)))
   (defn from-bytes [name bytes]
     (let [v1-end (block-end bytes 0 4)
           v1? (and (/= v1-end -1) (= 0 (byte-at bytes 4)))
