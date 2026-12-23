@@ -1528,3 +1528,5 @@ and the zero delta renders as `0s`.")
           (String.concat
             &[(if (Long.< total 0l) @"-" @"") (String.join " " &parts)])))))
   (implements str Duration.str))
+
+(load "src/zoneinfo.carp")

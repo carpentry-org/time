@@ -5,9 +5,9 @@
 (Project.config "docs-logo" "")
 (Project.config "docs-url" "https://github.com/carpentry-org/time")
 (Project.config "docs-styling" "style.css")
-(Project.config "docs-prelude" "This library exports three datatypes:
-[`Datetime`](./Datetime.html), [`Duration`](./Duration.html), and
-[`Timezone`](./Timezone.html).
+(Project.config "docs-prelude" "This library exports four datatypes:
+[`Datetime`](./Datetime.html), [`Duration`](./Duration.html),
+[`Timezone`](./Timezone.html), and [`ZoneInfo`](./ZoneInfo.html).
 
 `Datetime` is meant to be a low friction datatype; this means that it should
 be relatively easy to create, modify, and convert to other types! It can be
@@ -18,6 +18,9 @@ formatting API.
 weeks from those times.
 
 `Timezone` represents a timezone with a name, UTC offset, and DST flag.
+
+`ZoneInfo` represents a named time zone such as `Europe/Berlin`. It knows which
+`Timezone` holds there at any moment.
 
 ### Formatting
 ```
@@ -40,5 +43,5 @@ weeks from those times.
     (Result.Error e) (println* &e)))
 ```")
 
-(save-docs Timezone Datetime Duration)
+(save-docs Timezone ZoneInfo Datetime Duration)
 (quit)
