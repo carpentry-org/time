@@ -767,6 +767,14 @@
     (assert-true test
       (or spans-a-second? (and (<= lo ns) (<= ns hi)))
       "now reads its nanoseconds off the full-width clock"))
+  (assert-true test
+    (let [tz (Maybe.from @(Datetime.tz &(Datetime.now)) (Timezone.zero))]
+      (< (Long.abs @(Timezone.delta &tz)) 86400l))
+    "now's UTC offset is less than a day")
+  (assert-true test
+    (let [now (Datetime.to-unix-timestamp &(Datetime.now))]
+      (< (Long.abs (- now (Long.from-int (System.time)))) 5l))
+    "now's UNIX timestamp agrees with the system clock")
 
   (assert-equal test
     &@"00:00:30"

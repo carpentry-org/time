@@ -10,8 +10,8 @@ struct tm* create_time() {
   return localtime(&rawtime);
 }
 
-Long* TM_tm_gmtoff(TM* t) {
-  return (Long*)(&t->tm_gmtoff);
+Long TM_tm_gmtoff(TM* t) {
+  return t->tm_gmtoff;
 }
 
 String* TM_tm_zone(TM* t) {
