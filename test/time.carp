@@ -2611,6 +2611,10 @@
     &(around &(from-rule "AAA0BBB,59/0,300") (utc 2052 2 29 0 0 0))
     "rule: n counts February 29, from 0")
   (assert-equal test
+    &@"AAA -86400, BBB -86398 dst"
+    &(around &(from-rule "AAA+24BBB23:59:58,J1/167,J365") (utc 2050 1 8 23 0 0))
+    "rule: a + sign, seconds, and the largest offset and time")
+  (assert-equal test
     &@"JST 32400, JST 32400"
     &(around &(from-rule "JST-9") (utc 2050 7 1 0 0 0))
     "rule: no daylight saving time")
@@ -2648,11 +2652,14 @@
                  @"CET-1CEST"
                  @"CET-1CEST,M3.5.0"
                  @"CET-1CEST,M3.5.0,M10.5.0,"
+                 @"CET-1CEST,M0.5.0,M10.5.0"
                  @"CET-1CEST,M13.5.0,M10.5.0"
+                 @"CET-1CEST,M3.0.0,M10.5.0"
                  @"CET-1CEST,M3.6.0,M10.5.0"
                  @"CET-1CEST,M3.5.7,M10.5.0"
                  @"CET-1CEST,M3.5,M10.5.0"
                  @"CET-1CEST,J0,J365"
+                 @"CET-1CEST,J60,J366"
                  @"CET-1CEST,366,J365"
                  @"CET-1CEST,M3.5.0/168,M10.5.0"])
     "from-bytes: an invalid rule is an error")
@@ -2690,6 +2697,10 @@
     "from-bytes: a file that is cut short is an error")
   (assert-true test (refused-with? 0 88b) "from-bytes: checks the first bytes")
   (assert-true test
+    (Result.error?
+      &(ZoneInfo.from-bytes "test" &(Array.aset (tz-file &[] "JST-9") 70 88b)))
+    "from-bytes: checks the first bytes of the second block")
+  (assert-true test
     (refused-with? 31 1b)
     "from-bytes: leap seconds are an error")
   (assert-true test
@@ -2709,7 +2720,7 @@
     (refused-with? 52 2b)
     "from-bytes: a change to a missing type is an error")
   (assert-true test
-    (refused-with? 54 1b)
+    (and (refused-with? 54 1b) (refused-with? 54 255b))
     "from-bytes: an offset of months is an error")
   (assert-true test
     (refused-with? 59 9b)
