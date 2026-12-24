@@ -69,6 +69,104 @@
       (set! ord (Int.inc ord)))
     bad))
 
+; "CEST 7200 dst": abbreviation, offset and DST flag
+(defn tz-text [tz]
+  (fmt "%s %s%s"
+       (Timezone.name tz)
+       &(Long.str @(Timezone.delta tz))
+       (if @(Timezone.dst? tz) " dst" "")))
+
+(defn utc [y mo d h mi s] (Datetime.to-unix-timestamp &(at y mo d h mi s)))
+
+; what `zone` says in the last second before `ts` and at `ts`
+(defn around [zone ts]
+  (match-ref zone
+    (Result.Success z)
+      (fmt "%s, %s"
+           &(tz-text &(ZoneInfo.at z (Long.dec ts)))
+           &(tz-text &(ZoneInfo.at z ts)))
+    (Result.Error e) @e))
+
+(defn stamp-tz [dt]
+  (fmt "%s %s"
+       &(stamp dt)
+       &(tz-text &(Maybe.from @(Datetime.tz dt) (Timezone.zero)))))
+
+(defn localized [zone dt]
+  (match-ref zone
+    (Result.Success z) (stamp-tz &(Datetime.localize dt z))
+    (Result.Error e) @e))
+
+; `ns` as big-endian numbers of `size` bytes
+(defn big-endian [size ns]
+  (let-do [bytes []]
+    (for [i 0 (* size (Array.length ns))]
+      (let [n @(Array.unsafe-nth ns (/ i size))
+            bits (Long.from-int (* 8 (- (Int.dec size) (mod i size))))]
+        (Array.push-back! &bytes
+                          (Byte.from-int
+                            (Long.to-int
+                              (Long.bit-and 255l (Long.bit-shift-right n bits)))))))
+    bytes))
+
+; a block of a zone file: CET, then CEST and CET in turn from the `times` on
+(defn tz-block [version size times]
+  (let [n (Array.length times)]
+    (Array.concat
+      &[(String.to-bytes "TZif")
+        [version]
+        (Array.replicate 15 &0b)
+        (big-endian 4 &[0l 0l 0l (Long.from-int n) 2l 9l])
+        (big-endian size times)
+        (Array.prefix &[1b 0b] n)
+        [0b 0b 14b 16b 0b 0b 0b 0b 28b 32b 1b 4b]
+        (String.to-bytes "CET")
+        [0b]
+        (String.to-bytes "CEST")
+        [0b]])))
+
+; a zone file with `line` as its rule; its first block is there to be skipped
+(defn tz-file [times line]
+  (Array.concat
+    &[(tz-block 51b 4 &[5l])
+      (tz-block 51b 8 times)
+      [10b]
+      (String.to-bytes line)
+      [10b]]))
+
+(defn from-rule [line] (ZoneInfo.from-bytes "test" &(tz-file &[] line)))
+
+; a version 1 file, CEST from -100 to 100, with some bytes left over at the end
+(defn v1-file []
+  (Array.concat &[(tz-block 0b 4 &[-100l 100l]) (Array.replicate 16 &0b)]))
+
+; is that file an error once byte `i` is `b`?
+(defn refused-with? [i b]
+  (Result.error? &(ZoneInfo.from-bytes "test" &(Array.aset (v1-file) i b))))
+
+; the length of the shortest prefix of `bytes` that loads
+(defn shortest [bytes]
+  (let-do [n 0]
+    (while (Result.error? &(ZoneInfo.from-bytes "test" &(Array.prefix bytes n)))
+      (set! n (Int.inc n)))
+    n))
+
+(register set-env (Fn [(Ptr CChar) (Ptr CChar) Int] Int) "setenv")
+
+; does `name` load while TZDIR is `dir`? Leaves TZDIR empty
+(defn loads-from? [dir name]
+  (let-do [ok (= 0 (set-env (String.cstr "TZDIR") (String.cstr dir) 1))]
+    (set! ok (and ok (Result.success? &(ZoneInfo.load name))))
+    (and (= 0 (set-env (String.cstr "TZDIR") (String.cstr "") 1)) ok)))
+
+; those of `xs` that `f` turns into a zone
+(defn accepted [f xs]
+  (let-do [ok []]
+    (for [i 0 (Array.length xs)]
+      (let [x (Array.unsafe-nth xs i)]
+        (when (Result.success? &(~f x)) (Array.push-back! &ok @x))))
+    (String.join " | " &ok)))
+
 (deftest test
   (assert-equal test
     2024
@@ -2411,4 +2509,256 @@
     (Duration.=
       &(Duration.from-seconds (Duration.to-seconds &(Duration.days 36525)))
       &(Duration.days 36525))
-    "from-seconds: round-trips to-seconds"))
+    "from-seconds: round-trips to-seconds")
+
+  (assert-equal test
+    &@"CEST 7200 dst, CEST 7200 dst"
+    &(around &(ZoneInfo.load "Europe/Berlin") (utc 2024 7 1 12 0 0))
+    "ZoneInfo.at: Berlin in summer")
+  (assert-equal test
+    &@"CET 3600, CET 3600"
+    &(around &(ZoneInfo.load "Europe/Berlin") (utc 2024 1 1 12 0 0))
+    "ZoneInfo.at: Berlin in winter")
+  (assert-equal test
+    &@"CET 3600, CEST 7200 dst"
+    &(around &(ZoneInfo.load "Europe/Berlin") (utc 2024 3 31 1 0 0))
+    "ZoneInfo.at: clocks go forward in Berlin")
+  (assert-equal test
+    &@"CEST 7200 dst, CET 3600"
+    &(around &(ZoneInfo.load "Europe/Berlin") (utc 2024 10 27 1 0 0))
+    "ZoneInfo.at: clocks go back in Berlin")
+  (assert-equal test
+    &@"AEDT 39600 dst, AEST 36000"
+    &(around &(ZoneInfo.load "Australia/Sydney") (utc 2024 4 6 16 0 0))
+    "ZoneInfo.at: clocks go back in Sydney in April")
+  (assert-equal test
+    &@"EST -18000, EDT -14400 dst"
+    &(around &(ZoneInfo.load "America/New_York") (utc 1974 1 6 7 0 0))
+    "ZoneInfo.at: New York in January 1974")
+  (assert-equal test
+    &@"2024-07-01 14:00:00 CEST 7200 dst"
+    &(match (ZoneInfo.load "Europe/Berlin")
+      (Result.Success z)
+        (stamp-tz
+          &(Datetime.in-zone
+            &(at-tz 2024 7 1 7 0 0 (Timezone.init @"EST" -18000l false))
+            &z))
+      (Result.Error e) e)
+    "in-zone: an instant with another offset")
+
+  (assert-equal test
+    &@"2024-03-31 01:30:00 CET 3600"
+    &(localized &(ZoneInfo.load "Europe/Berlin")
+                &(at-tz 2024 3 31 1 30 0 (Timezone.init @"EST" -18000l false)))
+    "localize: keeps the clock and ignores the old timezone")
+  (assert-equal test
+    &@"2007-03-11 03:30:00 EDT -14400 dst"
+    &(localized &(ZoneInfo.load "America/New_York") &(at 2007 3 11 2 30 0))
+    "localize: a skipped time, the example of RFC 5545")
+  (assert-equal test
+    &@"2007-11-04 01:30:00 EDT -14400 dst"
+    &(localized &(ZoneInfo.load "America/New_York") &(at 2007 11 4 1 30 0))
+    "localize: a repeated time, the example of RFC 5545")
+  (assert-equal test
+    &@"2007-11-04 02:00:00 EST -18000"
+    &(localized &(ZoneInfo.load "America/New_York") &(at 2007 11 4 2 0 0))
+    "localize: the first time that isn’t repeated")
+
+  (assert-equal test
+    &@"CET 3600, CEST 7200 dst"
+    &(around &(from-rule "CET-1CEST,M3.5.0,M10.5.0/3") (utc 2050 3 27 1 0 0))
+    "rule: the last of four Sundays")
+  (assert-equal test
+    &@"CEST 7200 dst, CET 3600"
+    &(around &(from-rule "CET-1CEST,M3.5.0,M10.5.0/3") (utc 2050 10 30 1 0 0))
+    "rule: the last of five Sundays")
+  (assert-equal test
+    &@"+1245 45900, +1345 49500 dst"
+    &(around
+      &(from-rule "<+1245>-12:45<+1345>,M9.5.0/2:45,M4.1.0/3:45")
+      (utc 2050 9 24 14 0 0))
+    "rule: summer time starts in September")
+  (assert-equal test
+    &@"+1345 49500 dst, +1245 45900"
+    &(around
+      &(from-rule "<+1245>-12:45<+1345>,M9.5.0/2:45,M4.1.0/3:45")
+      (utc 2050 4 2 14 0 0))
+    "rule: and ends in April")
+  (assert-equal test
+    &@"-02 -7200, -01 -3600 dst"
+    &(around
+      &(from-rule "<-02>2<-01>,M3.5.0/-1,M10.5.0/0")
+      (utc 2050 3 27 1 0 0))
+    "rule: a change on the day before")
+  (assert-equal test
+    &@"EET 7200, EEST 10800 dst"
+    &(around &(from-rule "EET-2EEST,M3.4.4/50,M10.4.4/50") (utc 2050 3 26 0 0 0))
+    "rule: a change two days later")
+  (assert-equal test
+    &@"IST 3600, GMT 0 dst"
+    &(around &(from-rule "IST-1GMT0,M10.5.0,M3.5.0/1") (utc 2050 10 30 1 0 0))
+    "rule: daylight saving time in winter")
+  (assert-equal test
+    &@"EDT -14400 dst, EDT -14400 dst"
+    &(around &(from-rule "XXX3EDT4,0/0,J365/23") (utc 2050 1 1 0 0 0))
+    "rule: all year, at New Year in UTC")
+  (assert-equal test
+    &@"EDT -14400 dst, EDT -14400 dst"
+    &(around &(from-rule "XXX3EDT4,0/0,J365/23") (utc 2050 1 1 3 0 0))
+    "rule: all year, at New Year in standard time")
+  (assert-equal test
+    &@"AAA 0, BBB 3600 dst"
+    &(around &(from-rule "AAA0BBB,J60/0,J300") (utc 2052 3 1 0 0 0))
+    "rule: Jn doesn’t count February 29")
+  (assert-equal test
+    &@"AAA 0, BBB 3600 dst"
+    &(around &(from-rule "AAA0BBB,J59/0,J300") (utc 2052 2 28 0 0 0))
+    "rule: Jn before February 29")
+  (assert-equal test
+    &@"AAA 0, BBB 3600 dst"
+    &(around &(from-rule "AAA0BBB,59/0,300") (utc 2052 2 29 0 0 0))
+    "rule: n counts February 29, from 0")
+  (assert-equal test
+    &@"AAA -86400, BBB -86398 dst"
+    &(around &(from-rule "AAA+24BBB23:59:58,J1/167,J365") (utc 2050 1 8 23 0 0))
+    "rule: a + sign, seconds, and the largest offset and time")
+  (assert-equal test
+    &@"JST 32400, JST 32400"
+    &(around &(from-rule "JST-9") (utc 2050 7 1 0 0 0))
+    "rule: no daylight saving time")
+  (assert-equal test
+    &@"CET 3600, CEST 7200 dst"
+    &(around
+      &(from-rule "CET-1CEST,M3.5.0,M10.5.0/3")
+      (+ (utc 2050 3 27 1 0 0) (* 1000000l (* 146097l 86400l))))
+    "rule: the same change 400 million years later")
+  (assert-equal test
+    &@"2050-03-27 03:30:00 CEST 7200 dst"
+    &(localized &(from-rule "CET-1CEST,M3.5.0,M10.5.0/3") &(at 2050 3 27 2 30 0))
+    "rule: localize a skipped time")
+  (assert-equal test
+    &@"2050-10-30 02:30:00 CEST 7200 dst"
+    &(localized
+      &(from-rule "CET-1CEST,M3.5.0,M10.5.0/3")
+      &(at 2050 10 30 2 30 0))
+    "rule: localize a repeated time")
+  (assert-equal test
+    &@"2050-10-30 01:30:00 IST 3600"
+    &(localized
+      &(from-rule "IST-1GMT0,M10.5.0,M3.5.0/1")
+      &(at 2050 10 30 1 30 0))
+    "rule: localize a repeated time before daylight saving time")
+  (assert-equal test
+    &@""
+    &(accepted &from-rule
+               &[@"CET"
+                 @"CE-1"
+                 @"<CET-1"
+                 @"CET-25"
+                 @"CET-1:60"
+                 @"CET-1 "
+                 @"CET-1CEST"
+                 @"CET-1CEST,M3.5.0"
+                 @"CET-1CEST,M3.5.0,M10.5.0,"
+                 @"CET-1CEST,M0.5.0,M10.5.0"
+                 @"CET-1CEST,M13.5.0,M10.5.0"
+                 @"CET-1CEST,M3.0.0,M10.5.0"
+                 @"CET-1CEST,M3.6.0,M10.5.0"
+                 @"CET-1CEST,M3.5.7,M10.5.0"
+                 @"CET-1CEST,M3.5,M10.5.0"
+                 @"CET-1CEST,J0,J365"
+                 @"CET-1CEST,J60,J366"
+                 @"CET-1CEST,366,J365"
+                 @"CET-1CEST,M3.5.0/168,M10.5.0"])
+    "from-bytes: an invalid rule is an error")
+
+  (assert-equal test
+    &@"CET 3600, CEST 7200 dst"
+    &(around &(ZoneInfo.from-bytes "test" &(v1-file)) (utc 1969 12 31 23 58 20))
+    "from-bytes: the first change of a version 1 file")
+  (assert-equal test
+    &@"CEST 7200 dst, CET 3600"
+    &(around &(ZoneInfo.from-bytes "test" &(v1-file)) (utc 1970 1 1 0 1 40))
+    "from-bytes: the last change of a version 1 file")
+  (assert-equal test
+    &@"CEST 7200 dst, CEST 7200 dst"
+    &(around
+      &(ZoneInfo.from-bytes "test" &(tz-file &[100l] ""))
+      (utc 2050 1 1 0 0 0))
+    "from-bytes: the last type stays without a rule")
+  (assert-equal test
+    &@"CEST 7200 dst, UTC 0"
+    &(around
+      &(ZoneInfo.from-bytes "test" &(tz-file &[0l 86400l] "UTC0"))
+      (utc 1970 1 2 0 0 0))
+    "from-bytes: the rule holds from the last change on")
+  (assert-equal test
+    &@"2024-10-27 02:30:00 AAA 7200"
+    &(localized
+      &(ZoneInfo.from-bytes "test"
+                            &(tz-file &[1729987200l] "AAA-2BBB,M3.5.0,M10.5.0/3"))
+      &(at 2024 10 27 2 30 0))
+    "from-bytes: localize just after the last change")
+  (assert-equal test
+    (Array.length &(tz-file &[100l] "JST-9"))
+    (shortest &(tz-file &[100l] "JST-9"))
+    "from-bytes: a file that is cut short is an error")
+  (assert-true test (refused-with? 0 88b) "from-bytes: checks the first bytes")
+  (assert-true test
+    (Result.error?
+      &(ZoneInfo.from-bytes "test" &(Array.aset (tz-file &[] "JST-9") 70 88b)))
+    "from-bytes: checks the first bytes of the second block")
+  (assert-true test
+    (refused-with? 31 1b)
+    "from-bytes: leap seconds are an error")
+  (assert-true test
+    (refused-with? 32 255b)
+    "from-bytes: a negative count is an error")
+  (assert-true test
+    (refused-with? 33 127b)
+    "from-bytes: a count past the end is an error")
+  (assert-true test
+    (refused-with? 44 0b)
+    "from-bytes: times out of order are an error")
+  (assert-true test
+    (Result.error?
+      &(ZoneInfo.from-bytes "test" &(Array.aset (tz-block 0b 4 &[]) 39 0b)))
+    "from-bytes: a file without types is an error")
+  (assert-true test
+    (refused-with? 52 2b)
+    "from-bytes: a change to a missing type is an error")
+  (assert-true test
+    (and (refused-with? 54 1b) (refused-with? 54 255b))
+    "from-bytes: an offset of months is an error")
+  (assert-true test
+    (refused-with? 59 9b)
+    "from-bytes: an abbreviation out of range is an error")
+  (assert-true test
+    (refused-with? 74 88b)
+    "from-bytes: an abbreviation without an end is an error")
+
+  (assert-equal test
+    &@""
+    &(accepted &ZoneInfo.load
+               &[@""
+                 @"/UTC"
+                 @"./UTC"
+                 @"Europe/../UTC"
+                 @"../zoneinfo/UTC"
+                 @"Europe//Berlin"
+                 @"UTC/"])
+    "load: a name that could leave the directory is an error")
+  (assert-equal test
+    &@""
+    &(accepted &ZoneInfo.load
+               &[@"Europe" @"zone.tab" @"Europe/Nowhere" @"right/UTC"])
+    "load: a directory, another file and an unknown name are errors")
+  (assert-true test
+    (loads-from? "/usr/share" "zoneinfo/UTC")
+    "load: looks in TZDIR")
+  (assert-false test
+    (loads-from? "/usr/share" "UTC")
+    "load: looks nowhere else if TZDIR is set")
+  (assert-true test
+    (loads-from? "" "UTC")
+    "load: an empty TZDIR is the same as none"))

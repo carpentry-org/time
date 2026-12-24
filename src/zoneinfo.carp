@@ -1,0 +1,349 @@
+; `month` is 0 for the POSIX form `n` (days from 0) and -1 for `Jn` (days from 1
+; that skip February 29)
+(deftype ZoneChange [month Int
+                     week Int
+                     day Int
+                     secs Int])
+(hidden ZoneChange)
+(derive ZoneChange zero)
+
+(deftype ZoneRule [std Timezone
+                   dst Timezone
+                   start ZoneChange
+                   end ZoneChange])
+(hidden ZoneRule)
+
+; `kinds` are indices into `types`, the first for the time before all changes
+(deftype ZoneData
+  [times (Array Long)
+   kinds (Array Int)
+   types (Array Timezone)
+   rule ZoneRule])
+(hidden ZoneData)
+
+; `pos` is -1 after an error
+(deftype ZoneCursor [bytes (Array Byte)
+                     pos Int])
+(hidden ZoneCursor)
+
+(deftype ZoneInfo [data- ZoneData])
+
+(doc ZoneInfo "A named time zone, such as `Europe/Berlin`. It knows which offset
+holds at any moment, from the zone files of the system.
+
+Use it with [`Datetime.in-zone`](./Datetime.html#in-zone) and
+[`Datetime.localize`](./Datetime.html#localize).")
+(defmodule ZoneInfo
+  (hidden data-)
+  (private data-)
+  (hidden set-data-)
+  (private set-data-)
+  (hidden set-data-!)
+  (private set-data-!)
+  (hidden update-data-)
+  (private update-data-)
+  (hidden init)
+  (private init)
+
+  (defn- byte-at [b i] (Byte.to-int @(Array.unsafe-nth b i)))
+
+  ; the `n` bytes at `i` as a signed big-endian number
+  (defn- big-endian [b i n]
+    (let-do [v (if (> (byte-at b i) 127) -1l 0l)]
+      (for [j i (+ i n)] (set! v (+ (* v 256l) (Long.from-int (byte-at b j)))))
+      v))
+
+  (defn- fail [c] (ZoneCursor.set-pos! c -1))
+
+  ; the next character, NUL at the end and after an error
+  (defn- peek [c]
+    (let [i @(ZoneCursor.pos c)
+          b (ZoneCursor.bytes c)]
+      (Char.from-int (if (and (>= i 0) (< i (Array.length b))) (byte-at b i) 0))))
+
+  (defn- advance [c] (ZoneCursor.set-pos! c (Int.inc @(ZoneCursor.pos c))))
+
+  (defn- skip? [c ch]
+    (let-do [found (= ch (peek c))] (when found (advance c)) found))
+
+  (defn- expect [c ch] (unless (skip? c ch) (fail c)))
+
+  (defn- number [c lo hi]
+    (let-do [n (if (Char.num? (peek c)) 0 -1)]
+      (while-do (and (Char.num? (peek c)) (<= n hi))
+        (set! n (+ (* 10 n) (- (Char.to-int (peek c)) (Char.to-int \0))))
+        (advance c))
+      (when (or (< n lo) (> n hi)) (fail c))
+      n))
+
+  ; [+-]hh[:mm[:ss]] in seconds
+  (defn- clock [c hours]
+    (let-do [sign (if (or (skip? c \+) (not (skip? c \-))) 1 -1)
+             secs (* 3600 (number c 0 hours))]
+      (when-do (skip? c \:)
+        (set! secs (+ secs (* 60 (number c 0 59))))
+        (when (skip? c \:) (set! secs (+ secs (number c 0 59)))))
+      (* sign secs)))
+
+  (defn- name-char? [ch quoted]
+    (or (Char.alpha? ch)
+        (and quoted (or (Char.num? ch) (or (= ch \+) (= ch \-))))))
+
+  (defn- abbreviation [c]
+    (let-do [quoted (skip? c \<)
+             from @(ZoneCursor.pos c)]
+      (while (name-char? (peek c) quoted) (advance c))
+      (let-do [to @(ZoneCursor.pos c)]
+        (when quoted (expect c \>))
+        (when (< (- to from) 3) (fail c))
+        (String.from-bytes &(Array.slice (ZoneCursor.bytes c) from to)))))
+
+  ; `delta` is the offset if none is given
+  (defn- local-type [c dst? delta]
+    (let [name (abbreviation c)]
+      (Timezone.init name
+                     (if (= (peek c) \,)
+                       delta
+                       (Long.from-int (neg (clock c 24))))
+                     dst?)))
+
+  (defn- change [c]
+    (let-do [month 0
+             week 0
+             day 0]
+      (cond
+        (skip? c \M)
+          (do
+            (set! month (number c 1 12))
+            (expect c \.)
+            (set! week (number c 1 5))
+            (expect c \.)
+            (set! day (number c 0 6)))
+        (skip? c \J) (do (set! month -1) (set! day (number c 1 365)))
+        (set! day (number c 0 365)))
+      (ZoneChange.init month week day (if (skip? c \/) (clock c 167) 7200))))
+
+  ; reads the last line of a file, `tz` stays if that is empty
+  (defn- rule [c tz]
+    (let-do [std @tz
+             dst @tz
+             start (ZoneChange.zero)
+             end (ZoneChange.zero)]
+      (when-do (/= (peek c) \newline)
+        (set! std (local-type c false 0l))
+        (set! dst @&std)
+        (when-do (/= (peek c) \newline)
+          (set! dst (local-type c true (+ @(Timezone.delta &std) 3600l)))
+          (expect c \,)
+          (set! start (change c))
+          (expect c \,)
+          (set! end (change c))))
+      (ZoneRule.init std dst start end)))
+
+  ; the end of the block with its header at `h`, -1 unless `b` holds all of it
+  (defn- block-end [b h width]
+    (if (or (< h 0)
+            (or (> (+ h 44) (Array.length b))
+                (/= &(String.from-bytes &(Array.slice b h (+ h 4))) "TZif")))
+      -1
+      (let-do [sizes [1 1 (+ width 4) (+ width 1) 6 1]
+               end (Long.from-int (+ h 44))
+               ok true]
+        (for [i 0 6]
+          (let-do [n (big-endian b (+ h (+ 20 (* 4 i))) 4)]
+            (when (< n 0l) (set! ok false))
+            (set! end (+ end (* n (Long.from-int @(Array.unsafe-nth &sizes i)))))))
+        (if (and ok (<= end (Long.from-int (Array.length b))))
+          (Long.to-int end)
+          -1))))
+
+  (defn- parse-block [b h width end]
+    (let-do [n (Long.to-int (big-endian b (+ h 32) 4))
+             ntypes (Long.to-int (big-endian b (+ h 36) 4))
+             times-at (+ h 44)
+             kinds-at (+ times-at (* n width))
+             types-at (+ kinds-at n)
+             names-at (+ types-at (* 6 ntypes))
+             names-end (+ names-at (Long.to-int (big-endian b (+ h 40) 4)))
+             times []
+             kinds [0]
+             types []
+             ok (> ntypes 0)]
+      (for [i 0 n]
+        (let-do [ts (big-endian b (+ times-at (* i width)) width)
+                 kind (byte-at b (+ kinds-at i))]
+          (when (or (>= kind ntypes)
+                    (and (> i 0) (<= ts @(Array.unsafe-nth &times (Int.dec i)))))
+            (set! ok false))
+          (Array.push-back! &times ts)
+          (Array.push-back! &kinds kind)))
+      (for [i 0 ntypes]
+        (let-do [j (+ types-at (* 6 i))
+                 delta (big-endian b j 4)
+                 from (+ names-at (byte-at b (+ j 5)))
+                 to from]
+          (while (and (< to names-end) (/= 0 (byte-at b to)))
+            (set! to (Int.inc to)))
+          (when (or (>= to names-end) (or (< delta -89999l) (> delta 93599l)))
+            (set! ok false))
+          (Array.push-back! &types
+                            (Timezone.init
+                              (String.from-bytes &(Array.slice b from to))
+                              delta
+                              (/= 0 (byte-at b (+ j 4)))))))
+      (if (not ok)
+        (Maybe.Nothing)
+        (let-do [last (Array.unsafe-nth &types @(Array.unsafe-nth &kinds n))
+                 ; version 1 has no last line
+                 c (if (= width 4)
+                   (ZoneCursor.init [10b 10b] 0)
+                   (ZoneCursor.init @b end))
+                 r (do (expect &c \newline) (rule &c last))]
+          (expect &c \newline)
+          (if (= @(ZoneCursor.pos &c) -1)
+            (Maybe.Nothing)
+            (Maybe.Just (ZoneData.init times kinds types r)))))))
+
+  (doc from-bytes "reads a zone from the contents of a zone file (TZif, RFC
+9636), for programs that bring their own. `name` only appears in the error.
+
+A file that counts leap seconds is an error, since UNIX timestamps don’t.")
+  (sig from-bytes (Fn [&String &(Array Byte)] (Result ZoneInfo String)))
+  (defn from-bytes [name bytes]
+    (let [v1-end (block-end bytes 0 4)
+          v1? (and (/= v1-end -1) (= 0 (byte-at bytes 4)))
+          h (if v1? 0 v1-end)
+          width (if v1? 4 8)
+          end (if v1? v1-end (block-end bytes h width))]
+      (if (and (/= end -1) (/= 0l (big-endian bytes (+ h 28) 4)))
+        (Result.Error (fmt "time zone file counts leap seconds: '%s'" name))
+        (match (if (= end -1) (Maybe.Nothing) (parse-block bytes h width end))
+          (Maybe.Just d) (Result.Success (init d))
+          (Maybe.Nothing)
+            (Result.Error (fmt "not a valid time zone file: '%s'" name))))))
+
+  (defn- read-bytes [path]
+    (let [f (IO.Raw.fopen path "rb")]
+      (if (null? f)
+        (Maybe.Nothing)
+        (let-do [bytes []
+                 c (IO.Raw.fgetc f)]
+          (while-do (/= c IO.Raw.EOF)
+            (Array.push-back! &bytes (Byte.from-int c))
+            (set! c (IO.Raw.fgetc f)))
+          (IO.Raw.fclose! f)
+          (Maybe.Just bytes)))))
+
+  (doc load "reads the zone `name`, such as `Europe/Berlin`, from the zone files
+of the system.
+
+They are looked for in the directory that the environment variable `TZDIR` names,
+or else in `/usr/share/zoneinfo` and the other usual places. A `name` that could
+lead out of that directory is an error.")
+  (defn load [name]
+    (if (Array.any?
+        &(fn [part] (or (String.empty? part) (or (= part ".") (= part ".."))))
+        &(String.split-by name &[\/]))
+      (Result.Error (fmt "not a time zone name: '%s'" name))
+      (let-do [tzdir (Maybe.from (IO.getenv "TZDIR") @"")
+               dirs (if (String.empty? &tzdir)
+                 [@"/usr/share/zoneinfo"
+                  @"/usr/lib/zoneinfo"
+                  @"/usr/share/lib/zoneinfo"
+                  @"/etc/zoneinfo"]
+                 [tzdir])
+               bytes (Maybe.Nothing)]
+        (for [i 0 (Array.length &dirs)]
+          (when (Maybe.nothing? &bytes)
+            (set! bytes
+                  (read-bytes &(fmt "%s/%s" (Array.unsafe-nth &dirs i) name)))))
+        (match bytes
+          (Maybe.Just b) (from-bytes name &b)
+          (Maybe.Nothing) (Result.Error (fmt "unknown time zone: '%s'" name))))))
+
+  ; when `c` happens in `year`, in seconds of local time
+  (defn- change-in [c year]
+    (let [month @(ZoneChange.month c)
+          day @(ZoneChange.day c)
+          from (Datetime.date year (max month 1) 1)
+          first-day (Datetime.to-ordinal &from)
+          nth-day (+ first-day
+                     (+ (* 7 (Int.dec @(ZoneChange.week c)))
+                        (mod (- (+ day 7) (mod first-day 7)) 7)))
+          ord (cond
+            (= month 0) (+ first-day day)
+            (= month -1)
+              (+ first-day
+                 (if (and (> day 59) (Datetime.leap? &from)) day (Int.dec day)))
+            (= month @(Datetime.month &(Datetime.from-ordinal nth-day))) nth-day
+            (- nth-day 7))]
+      (+
+        (Datetime.to-unix-timestamp &(Datetime.from-ordinal ord))
+        (Long.from-int @(ZoneChange.secs c)))))
+
+  (defn- rule-at [r ts]
+    (let [std @(Timezone.delta (ZoneRule.std r))
+          dst @(Timezone.delta (ZoneRule.dst r))
+          ; the calendar repeats every 400 years
+          cycle (* 146097l 86400l)
+          t (mod (+ (mod ts cycle) (+ std (* 2l cycle))) cycle)
+          year @(Datetime.year &(Datetime.from-unix-timestamp t))
+          start (change-in (ZoneRule.start r) year)
+          end (+ (change-in (ZoneRule.end r) year) (- std dst))]
+      (if (if (< start end)
+          (and (<= start t) (< t end))
+          (or (<= start t) (< t end)))
+        @(ZoneRule.dst r)
+        @(ZoneRule.std r))))
+
+  (defn- type-at [z i]
+    (Array.unsafe-nth (ZoneData.types z)
+                      @(Array.unsafe-nth (ZoneData.kinds z) i)))
+
+  (defn- later [a b] (max @(Timezone.delta a) @(Timezone.delta b)))
+
+  (hidden lookup)
+  ; with `local?`, `t` is a local time: it comes before a change exactly if it is
+  ; less than the change plus the larger of the offsets on both sides
+  (defn lookup [zone t local?]
+    (let-do [z (data- zone)
+             times (ZoneData.times z)
+             n (Array.length times)
+             lo 0
+             hi n]
+      (while (< lo hi)
+        (let [i (/ (+ lo hi) 2)
+              ahead (if local? (later (type-at z i) (type-at z (Int.inc i))) 0l)]
+          (if (< (- t ahead) @(Array.unsafe-nth times i))
+            (set! hi i)
+            (set! lo (Int.inc i)))))
+      (if (< lo n)
+        @(type-at z lo)
+        (let [r (ZoneData.rule z)
+              ts (if local? (- t (later (ZoneRule.std r) (ZoneRule.dst r))) t)]
+          ; the rule holds from the last change on
+          (rule-at r
+                   (if (= n 0) ts (max ts @(Array.unsafe-nth times (Int.dec n)))))))))
+
+  (doc at "returns the `Timezone` that holds in `zone` at the UNIX timestamp
+`ts`: abbreviation, offset, and whether it is daylight saving time.")
+  (defn at [zone ts] (lookup zone ts false)))
+
+(defmodule Datetime
+  (doc in-zone "returns the `Datetime` `dt` expressed in the named `zone`. The
+instant stays the same, as in [`in-timezone`](#in-timezone).")
+  (defn in-zone [dt zone]
+    (in-timezone dt &(ZoneInfo.at zone (to-unix-timestamp dt))))
+
+  (doc localize "reads the date and time of `dt` as local time in the named
+`zone`, whatever timezone `dt` carries.
+
+A time that happens twice, when clocks go back, is the first of the two. A time
+that doesn’t exist, when they go forward, is read with the offset from before
+the change, so 02:30 becomes 03:30.")
+  (defn localize [dt zone]
+    (let-do [nd @dt]
+      (set-tz! &nd (Maybe.Nothing))
+      (set-tz! &nd
+               (Maybe.Just (ZoneInfo.lookup zone (to-unix-timestamp &nd) true)))
+      (in-zone &nd zone))))

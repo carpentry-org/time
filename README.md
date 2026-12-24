@@ -119,6 +119,45 @@ accessors `to-seconds`, `to-minutes`, `to-hours`, and `to-days` return whole
 units, truncated toward zero. `str` renders a delta like `1d 2h 3m 4s`, omitting
 zero components and prefixing negatives with `-`.
 
+### Time zones
+
+`ZoneInfo` is a named time zone, such as `Europe/Berlin`, read from the zone
+files of the system. `Datetime.in-zone` shows an instant in a zone, and
+`Datetime.localize` reads a date and time as local time there. Both find the
+offset that holds at that moment:
+
+```clojure
+(defn show [dt] (println* &(Datetime.strftime dt "%F %R %Z")))
+
+(defn main []
+  (let-do [berlin (Result.unsafe-from-success (ZoneInfo.load "Europe/Berlin"))
+           tokyo (Result.unsafe-from-success (ZoneInfo.load "Asia/Tokyo"))
+           call (Datetime.from-unix-timestamp 1774620000l)
+           nine (Duration.add &(Datetime.date 2026 3 28) &(Duration.hours 9))
+           alarm (Datetime.localize &nine &berlin)]
+    (show &(Datetime.in-zone &call &berlin)) ; => 2026-03-27 15:00 CET
+    (show &(Datetime.in-zone &call &tokyo)) ; => 2026-03-27 23:00 JST
+
+    ; 9:00 every day, on March 29 clocks go forward
+    (for [i 0 3]
+      (do
+        (show &alarm) ; => 2026-03-28 09:00 CET, 2026-03-29 09:00 CEST, ...
+        (set! alarm
+              (Datetime.localize
+                &(Duration.add &alarm &(Duration.days 1))
+                &berlin))))))
+```
+
+`Duration.add` keeps the old offset, so the loop calls `localize` again after
+adding a day. A time that happens twice, when clocks go back, is the first of
+the two. A time that doesn't exist, when they go forward, is read with the
+offset from before the change, so 02:30 becomes 03:30.
+
+`ZoneInfo.load` returns a `(Result ZoneInfo String)`. If the system has no zone
+files, as in many containers, install its `tzdata` package, set the environment
+variable `TZDIR` to a directory with a copy, or give the contents of a zone file
+to `ZoneInfo.from-bytes`.
+
 ## Testing
 
 ```
