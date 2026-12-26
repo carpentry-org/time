@@ -1226,6 +1226,94 @@ Example:
                       tz-val))))
         (Result.Error @&err))))
 
+  (private number-at)
+  (hidden number-at)
+  (defn number-at [s pos n] (Maybe.from (parse-digits s pos n) 0))
+
+  (doc from-rfc3339 "parses an RFC 3339 timestamp, the format of most JSON APIs,
+returning a `(Result Datetime String)`.
+
+The date, the time and the offset are all required. Digits of a second past the
+ninth are dropped, and a leap second (`23:59:60` UTC) keeps its 60.
+
+Example:
+```
+(Datetime.from-rfc3339 \"2024-03-15T14:30:00.25+01:00\")
+```")
+  (defn from-rfc3339 [s]
+    (if (not (Pattern.matches? #"^\d\d\d\d\-\d\d\-\d\d[Tt ]\d\d:\d\d:\d\d" s))
+      (Result.Error (fmt "not an RFC 3339 timestamp: \"%s\"" s))
+      (let [y (number-at s 0 4)
+            mo (number-at s 5 2)
+            d (number-at s 8 2)
+            h (number-at s 11 2)
+            mi (number-at s 14 2)
+            sc (number-at s 17 2)
+            fraction (Pattern.match-from #"^[.]\d+" s 19)
+            end (max 19 @(Pattern.MatchResult.end &fraction))
+            offset (String.byte-slice s end (String.length s))
+            off-h (number-at &offset 1 2)
+            off (* (if (= (String.head &offset) \-) -1 1)
+                   (+ (* off-h 60) (number-at &offset 4 2)))
+            last-utc-minute? (= 1439 (mod- (- (+ (* h 60) mi) off) 1440))]
+        (cond
+          (or (< mo 1) (> mo 12))
+            (Result.Error (fmt "month out of range: %d" mo))
+          (or (< d 1) (> d (days-in-month y mo)))
+            (Result.Error (fmt "day out of range for %04d-%02d: %d" y mo d))
+          (> h 23) (Result.Error (fmt "hour out of range: %d" h))
+          (> mi 59) (Result.Error (fmt "minute out of range: %d" mi))
+          (or (> off-h 23)
+              (not
+                (or (Pattern.matches? #"^[Zz]$" &offset)
+                    (Pattern.matches? #"^[+\-]\d\d:[0-5]\d$" &offset))))
+            (Result.Error
+              (fmt "expected Z or an offset like +01:00, got \"%s\"" &offset))
+          (> sc (if last-utc-minute? 60 59))
+            (Result.Error (fmt "second out of range: %d" sc))
+          (Result.Success
+            (init y
+                  mo
+                  d
+                  (Maybe.Just h)
+                  (Maybe.Just mi)
+                  (Maybe.Just sc)
+                  (if (= end 19)
+                    (Maybe.Nothing)
+                    (parse-digits
+                      &(String.append &(String.byte-slice s 20 end) "000000000")
+                      0
+                      9))
+                  (Maybe.Just
+                    (Timezone.init (if (= off 0) @"UTC" @"")
+                                   (* 60l (Long.from-int off))
+                                   false))))))))
+
+  (doc to-rfc3339 "formats the `Datetime` `dt` as an RFC 3339 timestamp, such as
+`2024-03-15T14:30:00.250+01:00`.
+
+A fraction of a second has three, six or nine digits. Without a timezone, `dt` is
+taken as UTC. The format has no offsets with seconds or of 24 hours and more, so
+such a time is written in UTC.")
+  (defn to-rfc3339 [dt]
+    (let [delta @(Timezone.delta &(Maybe.from @(tz dt) (Timezone.zero)))
+          mins (Long.to-int (/ delta 60l))
+          offset (if (= mins 0)
+            @"Z"
+            (fmt "%s%02d:%02d"
+                 (if (< mins 0) "-" "+")
+                 (/ (Int.abs mins) 60)
+                 (mod (Int.abs mins) 60)))
+          ns (Maybe.from @(nanoseconds dt) 0)
+          fraction (cond
+            (= ns 0) @""
+            (= 0 (mod ns 1000000)) (fmt ".%03d" (/ ns 1000000))
+            (= 0 (mod ns 1000)) (fmt ".%06d" (/ ns 1000))
+            (fmt ".%09d" ns))]
+      (if (or (/= 0l (mod delta 60l)) (>= (Long.abs delta) 86400l))
+        (to-rfc3339 &(to-utc dt))
+        (fmt "%sT%s%s%s" &(isoformat dt) &(isotime dt) &fraction &offset))))
+
   (doc = "is defined as the equality of all members of `a` and `b`, even the
 optional ones.")
   (defn = [a b]
