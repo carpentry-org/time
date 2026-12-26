@@ -167,6 +167,16 @@
         (when (Result.success? &(~f x)) (Array.push-back! &ok @x))))
     (String.join " | " &ok)))
 
+; `s` read as RFC 3339 and written again
+(defn rewritten [s]
+  (match (Datetime.from-rfc3339 s)
+    (Result.Success d) (Datetime.to-rfc3339 &d)
+    (Result.Error e) e))
+
+(defn rfc3339-unix [s]
+  (Result.map (Datetime.from-rfc3339 s)
+              &(fn [d] (Datetime.to-unix-timestamp &d))))
+
 (deftest test
   (assert-equal test
     2024
@@ -1898,6 +1908,105 @@
     &@""
     &(roundtrip-sweep SWEEP-FROM SWEEP-TO "%Y %W %A")
     "every date in the sweep survives a %Y %W %A roundtrip")
+
+  (assert-equal test
+    &(Array.replicate 5
+                      &(Result.Success (at-tz 2024 3 15 14 30 0 @&Timezone.utc)))
+    &(Array.copy-map &Datetime.from-rfc3339
+                     &[@"2024-03-15T14:30:00Z"
+                       @"2024-03-15t14:30:00z"
+                       @"2024-03-15 14:30:00Z"
+                       @"2024-03-15T14:30:00+00:00"
+                       @"2024-03-15T14:30:00-00:00"])
+    "from-rfc3339: five ways to write a time in UTC")
+  (assert-equal test
+    &(Result.Success (at-tz 2024 3 15 14 30 0 (Timezone.init @"" 19800l false)))
+    &(Datetime.from-rfc3339 "2024-03-15T14:30:00+05:30")
+    "from-rfc3339: an offset is a timezone without a name")
+  (assert-equal test
+    &(Result.Success 1710493200l)
+    &(rfc3339-unix "2024-03-15T14:30:00+05:30")
+    "from-rfc3339: the offset counts for the instant")
+  (assert-equal test
+    &(Result.Success 1483228800l)
+    &(rfc3339-unix "2016-12-31T18:29:60-05:30")
+    "from-rfc3339: a leap second is the same instant as the next second")
+  (assert-equal test
+    &[@"2024-03-15T14:30:00.500Z"
+      @"2024-03-15T14:30:00.123400Z"
+      @"2024-03-15T14:30:00.999999999Z"
+      @"2024-03-15T14:30:00Z"]
+    &(Array.copy-map &rewritten
+                     &[@"2024-03-15T14:30:00.5Z"
+                       @"2024-03-15T14:30:00.1234Z"
+                       @"2024-03-15T14:30:00.999999999999Z"
+                       @"2024-03-15T14:30:00.0Z"])
+    "to-rfc3339: three, six, nine or no digits for a fraction")
+  (assert-equal test
+    &@""
+    &(String.join " | "
+                  &(Array.copy-filter &(fn [s] (/= &(rewritten s) s))
+                                      &[@"0001-01-01T00:00:00Z"
+                                        @"2024-02-29T23:59:59.250+05:30"
+                                        @"2024-03-15T14:30:00.000001-00:30"
+                                        @"2024-03-15T14:30:00.000000001-03:30"
+                                        @"2016-12-31T23:59:60Z"
+                                        @"2017-01-01T05:29:60+05:30"
+                                        @"9999-12-31T23:59:59.999999999+23:59"]))
+    "to-rfc3339: writes the text that from-rfc3339 has read")
+  (assert-equal test
+    &@""
+    &(accepted &Datetime.from-rfc3339
+               &[@""
+                 @"2024-03-15"
+                 @"2024-03-15T14:30Z"
+                 @"2024-03-15T14:30:00"
+                 @"2024-03-15T14:30:00+0100"
+                 @"2024-03-15T14:30:00+01"
+                 @"2024-03-15T14:30:00Z "
+                 @"2024-03-15T14:30:00+01:000"
+                 @"2024-03-15T14:30:00.Z"
+                 @"2024-03-15T14:30:00,5Z"
+                 @"2024-03-15_14:30:00Z"
+                 @"2024-03/15T14:30:00Z"
+                 @"2024-03-15T14:30.00Z"
+                 @"2024-03-15T 4:30:00Z"
+                 @"24-03-15T14:30:00Z"
+                 @" 2024-03-15T14:30:00Z"])
+    "from-rfc3339: refuses everything that isn’t in the format")
+  (assert-equal test
+    &@""
+    &(accepted &Datetime.from-rfc3339
+               &[@"2024-00-15T14:30:00Z"
+                 @"2024-13-15T14:30:00Z"
+                 @"2024-03-00T14:30:00Z"
+                 @"2024-04-31T14:30:00Z"
+                 @"2024-03-15T24:00:00Z"
+                 @"2024-03-15T14:60:00Z"
+                 @"2024-03-15T14:30:60Z"
+                 @"2016-12-31T23:59:61Z"
+                 @"2016-12-31T23:59:60+01:00"
+                 @"2024-03-15T14:30:00+24:00"
+                 @"2024-03-15T14:30:00+01:60"])
+    "from-rfc3339: refuses fields that are out of range")
+  (assert-equal test
+    &(Result.Error @"day out of range for 2023-02: 29")
+    &(Datetime.from-rfc3339 "2023-02-29T00:00:00Z")
+    "from-rfc3339: refuses 29 February 2023")
+  (assert-equal test
+    &@"2024-03-15T00:00:00Z"
+    &(Datetime.to-rfc3339 &(Datetime.date 2024 3 15))
+    "to-rfc3339: a date without time and timezone is midnight in UTC")
+  (assert-equal test
+    &@"1889-12-31T23:06:32Z"
+    &(Datetime.to-rfc3339
+      &(at-tz 1890 1 1 0 0 0 (Timezone.init @"LMT" 3208l false)))
+    "to-rfc3339: an offset with seconds is written in UTC")
+  (assert-equal test
+    &@"2024-03-16T14:30:00Z"
+    &(Datetime.to-rfc3339
+      &(at-tz 2024 3 15 14 30 0 (Timezone.init @"X" -86400l false)))
+    "to-rfc3339: an offset of 24 hours is written in UTC")
 
   (assert-true test
     (= &(Datetime.date 2024 3 15) &(Datetime.date 2024 3 15))

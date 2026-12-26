@@ -50,6 +50,21 @@ field may be space-padded as in `Nov  6`. Every field must be in its range, the
 date must exist (`2100-02-29` is an error), and the whole input must be
 consumed. A format without a year parses into year `0`, which is a leap year.
 
+### RFC 3339
+
+`from-rfc3339` reads the timestamps that most JSON APIs send, and `to-rfc3339`
+writes them:
+
+```clojure
+(defn main []
+  (match (Datetime.from-rfc3339 "2024-03-15T14:30:00.25+01:00")
+    (Result.Success dt) (println* &(Datetime.to-rfc3339 &(Datetime.to-utc &dt)))
+    (Result.Error e) (println* &e)))
+```
+
+This prints `2024-03-15T13:30:00.250Z`. A `Datetime` without a timezone is
+written as UTC.
+
 ### Format specifiers
 
 Both `strftime` and `strptime` support the same set of format specifiers,
