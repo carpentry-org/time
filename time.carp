@@ -1234,7 +1234,10 @@ Example:
 returning a `(Result Datetime String)`.
 
 The date, the time and the offset are all required. Digits of a second past the
-ninth are dropped, and a leap second (`23:59:60` UTC) keeps its 60.
+ninth are dropped, and a leap second (`23:59:60` UTC) keeps its 60. It is
+accepted in the last minute of any UTC day, though RFC 3339 allows it only at the
+end of a month in which one was inserted. An offset of `-00:00` is read as UTC, so
+its meaning of an unknown local offset is lost.
 
 Example:
 ```
@@ -1294,7 +1297,11 @@ Example:
 
 A fraction of a second has three, six or nine digits. Without a timezone, `dt` is
 taken as UTC. The format has no offsets with seconds or of 24 hours and more, so
-such a time is written in UTC.")
+such a time is written in UTC.
+
+RFC 3339 requires a year of four digits, so the output is not valid outside the
+years `0` to `9999`: year `10000` gives `10000-01-01T00:00:00Z`, and year `-5`
+gives `-005-01-01T00:00:00Z`. `to-utc` can move a time out of that range.")
   (defn to-rfc3339 [dt]
     (let [delta @(Timezone.delta &(Maybe.from @(tz dt) (Timezone.zero)))
           mins (Long.to-int (/ delta 60l))
